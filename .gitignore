@@ -6,6 +6,7 @@
 !/app.js
 !/storage.js
 !/serve.mjs
+!/sqlcipher.mjs
 !/sw.js
 !/styles.css
 !/ui.css

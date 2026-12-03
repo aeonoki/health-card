@@ -62,12 +62,23 @@ function notify(message) {
 }
 
 function friendly(error) {
-  if (error?.name === "QuotaExceededError") return "Места в браузере не хватило. Сохрани резервную копию и попробуй файл меньшего размера.";
   return error?.message || "Не удалось выполнить действие. Повтори попытку.";
 }
 
+async function accessCard(mutator) {
+  try {
+    return await db.access(mutator);
+  } catch (error) {
+    if (error.status === 423 || error.status === 503) {
+      showUnlock(error.message);
+      void db.lock().catch(() => {});
+    }
+    throw error;
+  }
+}
+
 async function change(mutator) {
-  state = await db.access(mutator);
+  state = await accessCard(mutator);
   channel?.postMessage("updated");
   render();
 }
@@ -325,10 +336,10 @@ function remindersPage(kind) {
 }
 
 function backupPage() {
-  return heading("Резервная копия", "Сохрани записи и вложения отдельно от браузера.")
+  return heading("Резервная копия", "Сохрани записи и вложения отдельно от рабочей базы.")
     + `<div class="panel backup-card"><h2>Сохранить копию</h2><p class="subtle">Копия защищена паролем и включает вложения. Пароль понадобится для восстановления.</p>${action("Скачать копию", "backup-save", "", "primary")}</div>
-       <div class="panel backup-card"><h2>Восстановить или перенести</h2><p class="subtle">Файл можно открыть на другом устройстве. После подтверждения копия заменит карту в этом браузере.</p>${action("Открыть копию", "backup-load")}</div>
-       <div class="panel backup-card"><h2>Как хранятся записи</h2><p class="subtle">В этой версии записи и вложения хранятся в профиле браузера без шифрования со стороны приложения. Пароль защищает скачанную резервную копию. Очистка данных сайта может удалить карту.</p></div>` + back("summary");
+       <div class="panel backup-card"><h2>Восстановить или перенести</h2><p class="subtle">Файл можно открыть на другом устройстве. После подтверждения копия заменит записи и вложения карты в рабочей базе.</p>${action("Открыть копию", "backup-load")}</div>
+       <div class="panel backup-card"><h2>Рабочая база</h2><p class="subtle">Записи и вложения хранятся в локальной зашифрованной базе SQLCipher.</p>${action("Заблокировать базу", "lock-card")}</div>` + back("summary");
 }
 
 function summaryPage(doctor) {
@@ -438,8 +449,7 @@ function render() {
     backup: backupPage,
   };
   const term = homeSearch.value.trim();
-  view.innerHTML = (db.temporary ? '<p class="storage-warning" role="status">Браузер ограничил хранение для файла. Записи доступны до закрытия страницы.</p>' : "")
-    + (term && homePage ? results(term) : pages[route.page]());
+  view.innerHTML = term && homePage ? results(term) : pages[route.page]();
   if (focused && sectionSearchOpen) {
     const active = $("#section-search");
     active?.focus({ preventScroll: true });
@@ -680,11 +690,11 @@ function backupForm(restore) {
       const data = new FormData(form);
       if (restore) {
         const restored = await db.unpackBackup(data.get("file"), data.get("password"));
-        if (!window.confirm("Копия заменит все записи и вложения в этом браузере. Продолжить?")) return;
+        if (!window.confirm("Копия заменит все записи и вложения карты в рабочей базе. Продолжить?")) return;
         await change(() => restored);
         notify("Карта восстановлена.");
       } else {
-        const current = await db.access();
+        const current = await accessCard();
         const contents = await db.makeBackup(current, data.get("password"));
         download(contents, "karta-zdorovya-" + db.dateOffset() + ".healthcard", "application/octet-stream");
         notify("Резервная копия подготовлена.");
@@ -759,6 +769,10 @@ const actions = {
   calendar: id => calendar(itemById("reminders", id)),
   "backup-save": () => backupForm(false),
   "backup-load": () => backupForm(true),
+  "lock-card": async () => {
+    showUnlock();
+    await db.lock();
+  },
 };
 
 function resetSearch() {
@@ -838,21 +852,46 @@ window.addEventListener("hashchange", () => {
   window.scrollTo(0, 0);
 });
 channel?.addEventListener("message", async () => {
+  if (!state) return;
   try {
-    state = await db.access();
+    state = await accessCard();
     render();
   } catch (error) {
     notify(friendly(error));
   }
 });
-db.access().then(initial => {
-  state = initial;
-  render();
-}).catch(error => {
-  view.innerHTML = heading("Не удалось открыть карту") + list([], friendly(error) + " Проверь, разрешено ли этому сайту хранить данные.");
-});
-if (location.protocol !== "file:" && "serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("sw.js").catch(error => console.warn("Offline setup failed", error));
+
+function showUnlock(reason = "") {
+  state = undefined;
+  if (dialog.open) dialog.close();
+  resetSearch();
+  $("#nav").replaceChildren();
+  $("#home-title").hidden = true;
+  $(".topbar").hidden = true;
+  document.body.dataset.view = "unlock";
+  view.innerHTML = heading("Разблокировать карту", "Введи пароль локальной базы SQLCipher.")
+    + `<form id="unlock-form" class="form panel">
+      <label class="field">Пароль базы<input name="password" type="password" autocomplete="off" required></label>
+      <p class="form-error" role="alert" ${reason ? "" : "hidden"}>${esc(reason)}</p>
+      <div class="form-buttons"><button class="button primary" type="submit">Разблокировать</button></div>
+    </form>`;
+  const form = $("#unlock-form");
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    runForm(form, async () => {
+      const input = form.elements.password;
+      const password = input.value;
+      input.value = "";
+      state = await db.unlock(password);
+      render();
+    });
   });
+}
+
+if (location.protocol === "file:") {
+  view.innerHTML = heading("Запусти локальный сервер", "Выполни node serve.mjs и открой адрес из терминала.");
+} else {
+  showUnlock();
+  // Retire the older worker so returning visits use the server-backed card.
+  navigator.serviceWorker?.getRegistration().then(registration => registration?.update()).catch(() => {});
 }

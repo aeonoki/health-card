@@ -36,53 +36,74 @@ window.HealthStorage = (() => {
     return { version: 1, doctors: [], visits: [], documents: [], reminders: [], profile: { allergies: "", contact: "" } };
   }
 
-  const ready = new Promise((resolve, reject) => {
-    // Keep storage from the earlier seeded prototype available for recovery.
-    const request = indexedDB.open("my-health-card-local", 1);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains("card")) {
-        request.result.createObjectStore("card").put(blank(), "state");
-      }
+  let token;
+
+  async function request(path, method = "GET", data, session = token) {
+    let response;
+    try {
+      response = await fetch("/api/" + path, {
+        method,
+        cache: "no-store",
+        headers: {
+          "X-Health-Card": "1",
+          ...(session && { Authorization: "Bearer " + session }),
+          ...(data && { "Content-Type": "application/json" }),
+        },
+        body: data && JSON.stringify(data),
+      });
+    } catch {
+      throw Object.assign(new Error("Локальный сервер недоступен. Запусти его и разблокируй карту."), { status: 503 });
+    }
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result) {
+      throw Object.assign(new Error(result?.message || "Сервер карты недоступен. Проверь запуск."), { status: result ? response.status : 503 });
+    }
+    return result;
+  }
+
+  function unpackState(state) {
+    if (!state) return blank();
+    return {
+      ...state,
+      documents: state.documents.map(({ attachment, ...record }) => attachment === undefined
+        ? record
+        : { ...record, file: new Blob([decode(attachment)], { type: "application/octet-stream" }) }),
     };
-    request.onsuccess = () => {
-      request.result.onversionchange = () => request.result.close();
-      resolve(request.result);
-    };
-    request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error("Закрой другие вкладки карты и открой её снова."));
-  });
-  let temporaryCard;
+  }
+
+  async function packState(state) {
+    const documents = [];
+    for (const { file, ...record } of state.documents) {
+      if (file) record.attachment = encode(new Uint8Array(await file.arrayBuffer()));
+      documents.push(record);
+    }
+    return { ...state, documents };
+  }
+
+  async function unlock(password) {
+    const result = await request("unlock", "POST", { password }, null);
+    const card = unpackState(result.state);
+    token = result.token;
+    return card;
+  }
+
+  async function lock() {
+    const session = token;
+    token = undefined;
+    if (session) await request("lock", "POST", undefined, session);
+  }
 
   async function access(edit) {
-    let db;
-    try {
-      db = await ready;
-    } catch (error) {
-      if (location.protocol !== "file:" || !["SecurityError", "InvalidStateError", "ReferenceError"].includes(error?.name)) throw error;
-      temporaryCard ??= blank();
-      if (edit) temporaryCard = edit(structuredClone(temporaryCard));
-      return structuredClone(temporaryCard);
-    }
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction("card", edit ? "readwrite" : "readonly");
-      const store = tx.objectStore("card");
-      const request = store.get("state");
-      let state;
-      let failure;
-      request.onsuccess = () => {
-        state = request.result ?? blank();
-        if (!edit) return;
-        try {
-          state = edit(state);
-          store.put(state, "state");
-        } catch (error) {
-          failure = error;
-          tx.abort();
-        }
-      };
-      tx.oncomplete = () => resolve(state);
-      tx.onabort = () => reject(failure ?? tx.error ?? new Error("Сохранение прервано."));
-    });
+    const session = token;
+    if (!session) throw Object.assign(new Error("Разблокируй базу перед сохранением."), { status: 423 });
+    const { state, revision } = await request("state", "GET", undefined, session);
+    const current = unpackState(state);
+    if (!edit) return current;
+    const updated = edit(current);
+    const packed = await packState(updated);
+    if (session !== token) throw Object.assign(new Error("База закрыта. Разблокируй карту."), { status: 423 });
+    await request("state", "PUT", { revision, state: packed }, session);
+    return updated;
   }
 
   function normalizeBackup(data) {
@@ -147,12 +168,7 @@ window.HealthStorage = (() => {
   async function makeBackup(state, password) {
     const size = state.documents.reduce((sum, record) => sum + (record.file?.size ?? 0), 0);
     if (size > maxBackup / 2) throw new Error("Вложения превышают размер одной резервной копии. Сохрани файлы отдельно.");
-    const documents = [];
-    for (const { file, ...record } of state.documents) {
-      if (file) record.attachment = encode(new Uint8Array(await file.arrayBuffer()));
-      documents.push(record);
-    }
-    const payload = new TextEncoder().encode(JSON.stringify({ ...state, documents }));
+    const payload = new TextEncoder().encode(JSON.stringify(await packState(state)));
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const key = await derive(password, salt);
@@ -179,5 +195,5 @@ window.HealthStorage = (() => {
     return normalizeBackup(JSON.parse(new TextDecoder().decode(payload)));
   }
 
-  return { categories, types, maxFile, dateOffset, blank, access, makeBackup, unpackBackup, get temporary() { return Boolean(temporaryCard); } };
+  return { categories, types, maxFile, dateOffset, access, unlock, lock, makeBackup, unpackBackup };
 })();

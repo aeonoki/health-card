@@ -1,5 +1,19 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
+import { loadEnvFile } from "node:process";
+import { createCardApi } from "./sqlcipher.mjs";
+
+try {
+  loadEnvFile(".env.local");
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+}
+
+const cardApi = createCardApi({
+  executable: process.env.HEALTH_CARD_SQLCIPHER || "sqlcipher",
+  database: process.env.HEALTH_CARD_DB,
+  onUnlock: () => console.log("SQLCipher: база открыта."),
+});
 
 const assets = new Map([
   ["/", ["index.html", "text/html;charset=utf-8"]],
@@ -17,7 +31,16 @@ const assets = new Map([
 const host = "127.0.0.1";
 const port = Number(process.env.HEALTH_CARD_PORT || 8127);
 
-createServer(async (request, response) => {
+const server = createServer(async (request, response) => {
+  const address = host + ":" + server.address().port;
+  if (request.headers.host !== address) {
+    response.writeHead(403).end();
+    return;
+  }
+  if (request.url?.startsWith("/api/")) {
+    await cardApi(request, response, "http://" + address);
+    return;
+  }
   const asset = assets.get(request.url?.split("?")[0]);
   if (!asset || !["GET", "HEAD"].includes(request.method)) {
     response.writeHead(404).end();
@@ -29,11 +52,12 @@ createServer(async (request, response) => {
     response.writeHead(200, {
       "Content-Type": contentType,
       "Content-Length": bytes.length,
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
     });
     response.end(request.method === "HEAD" ? undefined : bytes);
   } catch {
     response.writeHead(500).end();
   }
-}).listen(port, host, () => process.stdout.write("http://" + host + ":" + port + "/\n"));
+});
+server.listen(port, host, () => process.stdout.write("http://" + host + ":" + server.address().port + "/\n"));
