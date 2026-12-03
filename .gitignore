@@ -1,0 +1,15 @@
+# Track only the application, its icons, and the launch instructions.
+/*
+!/.gitignore
+!/README.md
+!/index.html
+!/app.js
+!/storage.js
+!/serve.mjs
+!/sw.js
+!/styles.css
+!/ui.css
+!/manifest.webmanifest
+!/icon-192.png
+!/icon-512.png
+!/nav-icons.png

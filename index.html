@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#050a13">
+  <meta name="description" content="Личная история приёмов, документы и напоминания.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'self'">
+  <title>Моя карта здоровья</title>
+  <link rel="icon" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="ui.css">
+  <script defer src="storage.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Перейти к содержимому</a>
+  <div class="ambient" aria-hidden="true"></div>
+  <aside class="sidebar">
+    <nav id="nav" aria-label="Основная навигация"></nav>
+  </aside>
+  <main id="content" class="workspace" tabindex="-1">
+    <div id="home-title" hidden><h1>Моя карта <em>здоровья</em></h1></div>
+    <header class="topbar" hidden>
+      <label class="search"><span class="glyph search-glyph" aria-hidden="true"></span><input id="search" type="search" placeholder="Найти в карте…" aria-label="Найти в карте"><kbd id="shortcut">/</kbd></label>
+    </header>
+    <div id="view"><div class="loading" role="status">Открываем карту…</div></div>
+  </main>
+  <dialog id="dialog" aria-labelledby="modal-title">
+    <div class="modal-head"><h2 id="modal-title"></h2><button class="icon-button" id="close" type="button" aria-label="Закрыть">×</button></div>
+    <div id="modal-body"></div>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
