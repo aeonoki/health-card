@@ -7,6 +7,7 @@ const dialog = $("#dialog");
 const modalBody = $("#modal-body");
 const homeSearch = $("#search");
 const ambient = $(".ambient");
+const sidebar = $(".sidebar");
 const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
 const config = {
   doctors: { title: "Врачи", single: "Врач", icon: "✚" },
@@ -14,21 +15,33 @@ const config = {
   documents: { title: "Документы", single: "Документ", icon: "▰" },
   reminders: { title: "Напоминания", single: "Напоминание", icon: "◷" },
 };
+const documentSections = {
+  exams: { title: "Исследования", single: "Исследование", addLabel: "Добавить исследование", icon: "exam" },
+  tests: { title: db.categories.tests.title, single: "Анализ", addLabel: "Добавить анализ", icon: "test" },
+  vaccines: { title: db.categories.vaccines.title, single: "Вакцинация", addLabel: "Добавить вакцинацию", icon: "vaccine" },
+  certificates: { title: db.categories.certificates.title, single: "Справка", addLabel: "Добавить справку", icon: "certificate" },
+  discharges: { title: db.categories.discharges.title, single: "Выписка из стационара", addLabel: "Добавить выписку", icon: "discharge" },
+};
+const isDocumentSection = category => Object.hasOwn(documentSections, category);
 const navigation = [
   ["home", "Главная", "home"],
   ["doctors", "Врачи", "doctor"],
-  ["documents/exams", "Исследования", "exam"],
-  ["documents/tests", "Анализы", "test"],
-  ["documents/vaccines", "Прививки", "vaccine"],
+  ...Object.entries(documentSections).map(([category, { title, icon }]) => ["documents/" + category, title, icon]),
 ];
 const pagesAvailable = new Set(["home", ...Object.keys(config), "document", "reminder", "backup", "history", "doctor-docs", "summary"]);
 const reminderTypes = [["visit", "Повторный приём"], ["test", "Повторный анализ"], ["other", "Другое"]];
+const medicalFieldLabels = {
+  diagnosis: { title: "Диагнозы", single: "Диагноз", add: "Добавить диагноз", remove: "Убрать диагноз" },
+  medicines: { title: "Препараты", single: "Препарат", add: "Добавить препарат", remove: "Убрать препарат" },
+};
+const defaultSummaryPriorities = ["high"];
 const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("health-card-local-changes") : null;
 let state;
 let toastTimer;
 let route = { page: "home", id: "" };
 let sectionQuery = "";
 let sectionSearchOpen = false;
+let sidebarPointerFocus = false;
 
 function escapeHtml(value = "") {
   const special = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -40,10 +53,13 @@ const newRecordId = () => typeof crypto.randomUUID === "function"
   : Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
 const itemById = (kind, id) => state[kind].find(record => record.id === id);
 const doctorRole = record => record?.specialty?.trim() || record?.title?.trim() || "";
+const doctorPrefix = /^врач(?:[\s–—-]+|$)/iu;
+const doctorSpecialty = record => doctorRole(record).replace(doctorPrefix, "") || doctorRole(record);
 const doctorHeading = record => {
   const role = doctorRole(record);
-  return /^врач(?:\s|-|$)/i.test(role) ? role : "Врач-" + role.toLocaleLowerCase("ru");
+  return doctorPrefix.test(role) ? role : "Врач-" + role.toLocaleLowerCase("ru");
 };
+const sortedDoctors = records => [...records].sort((a, b) => doctorSpecialty(a).localeCompare(doctorSpecialty(b), "ru"));
 const sorted = records => [...records].sort((a, b) => (b.date || "").localeCompare(a.date || "") || a.title.localeCompare(b.title, "ru"));
 const openFirst = records => [...records].sort((a, b) => a.status.localeCompare(b.status) * -1 || (a.date || "9999").localeCompare(b.date || "9999") || a.title.localeCompare(b.title, "ru"));
 
@@ -116,9 +132,17 @@ function sectionSearch(placeholder) {
   </label>` : "";
 }
 
-function matchesSearch(term, values) {
-  const normalize = value => String(value ?? "").toLocaleLowerCase("ru").replace(/ё/g, "е");
-  return normalize(term).trim().split(/\s+/).every(word => values.some(value => normalize(value).includes(word)));
+function matchesSearch(term, values, details = []) {
+  const normalize = value => String(value ?? "").normalize("NFC").toLocaleLowerCase("ru").replace(/ё/g, "е");
+  const words = normalize(term).match(/[\p{L}\p{N}]+(?:[.-]\p{N}+)*/gu) ?? [];
+  const mainFields = values.map(normalize);
+  const detailFields = details.map(normalize);
+  return words.length > 0 && words.every(word => {
+    // Match the beginning of a word or date; one-letter queries only use the main fields.
+    const pattern = new RegExp("(?:^|[^\\p{L}\\p{N}])" + word.replace(/\./g, "\\."), "u");
+    return mainFields.some(value => pattern.test(value))
+      || (word.length > 1 && detailFields.some(value => pattern.test(value)));
+  });
 }
 
 function list(items, emptyText) {
@@ -209,22 +233,51 @@ function reminderKind(record) {
   return record.type || (itemById("documents", record.source)?.category === "tests" ? "test" : record.doctor ? "visit" : "other");
 }
 
+function matchesDoctor(term, record, details = []) {
+  const query = term.trim().replace(doctorPrefix, "");
+  const names = state.visits.filter(visit => visit.doctor === record.id).map(visit => visit.doctorFullName);
+  return !query || matchesSearch(query, [doctorSpecialty(record), ...names], details);
+}
+
+function doctorGroups(rows) {
+  const groups = new Map();
+  for (const record of rows) {
+    const initial = doctorSpecialty(record).match(/^\p{L}/u)?.[0].toLocaleUpperCase("ru") ?? "#";
+    const letter = record.pinned === true ? "★" : initial;
+    if (!groups.has(letter)) groups.set(letter, []);
+    groups.get(letter).push(record);
+  }
+  const letters = [...groups.keys()].filter(letter => letter !== "★" && letter !== "#")
+    .sort((a, b) => a.localeCompare(b, "ru"));
+  const order = ["★", ...letters, "#"].filter(letter => groups.has(letter));
+  return `<div class="doctor-groups">${order.map((letter, index) => {
+    const label = letter === "★" ? "Закреплённые врачи" : letter === "#" ? "Другие специальности" : letter;
+    const items = groups.get(letter).map(record => listItem({
+      leading: avatar(doctorSpecialty(record)), title: doctorHeading(record), path: "doctors/" + record.id,
+      actions: `<button type="button" class="button outline-button" data-action="pin-doctor" data-value="${esc(record.id)}" aria-pressed="${record.pinned === true}">${record.pinned === true ? "Открепить" : "Закрепить"}</button>`,
+    }));
+    return `<section class="doctor-group" aria-labelledby="doctor-group-${index}"><h2 id="doctor-group-${index}" aria-label="${esc(label)}"${letter === "★" ? ' class="doctor-group-star"' : ""}>${esc(letter)}</h2>${list(items, "")}</section>`;
+  }).join("")}</div>`;
+}
+
 function doctors() {
-  const rows = state.doctors.filter(record => !sectionQuery.trim() || matchesSearch(sectionQuery, [doctorHeading(record),
-    ...state.visits.filter(visit => visit.doctor === record.id).map(visit => visit.doctorFullName)]));
+  const term = sectionQuery.trim();
+  const rows = sortedDoctors(state.doctors.filter(record => !term || matchesDoctor(term, record)));
   return heading("Врачи", "", searchActions(action("Добавить врача", "new", "doctors", "primary")))
     + sectionSearch("Найти врача…")
-    + list(rows.map(record => listItem({
-      leading: avatar(doctorRole(record)), title: doctorHeading(record), path: "doctors/" + record.id,
-      actions: `<button type="button" class="button outline-button" data-action="pin-doctor" data-value="${esc(record.id)}" aria-pressed="${record.pinned === true}">${record.pinned ? "Открепить" : "Закрепить"}</button>`,
-    })), sectionQuery.trim() ? "По этому запросу врачи не найдены." : "Список врачей пока пуст.");
+    + (rows.length ? doctorGroups(rows) : list([], term ? "По этому запросу врачи не найдены." : "Список врачей пока пуст."));
 }
 
 function doctorPage(record) {
   const title = doctorHeading(record);
-  const prefix = title.match(/^врач(?:[\s–—-]+|$)/i)?.[0] ?? "";
-  const info = [["Основной диагноз", record.diagnosis], ["Препараты", record.medicines], ["Операции", record.operations]]
-    .filter(([, value]) => value).map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("");
+  const prefix = title.match(doctorPrefix)?.[0] ?? "";
+  const medicalInfo = db.medicalFields.map(field => {
+    const entries = db.medicalEntriesFor(record, field);
+    if (!entries.length) return "";
+    return `<div><dt>${medicalFieldLabels[field].title}</dt><dd class="medical-profile-entries"><ul>${entries.map(entry =>
+      `<li><span class="medical-entry-text">${esc(entry.text)}</span>${entry.priority === "high" ? '<span class="medical-priority priority-high">Важно</span>' : ""}</li>`).join("")}</ul></dd></div>`;
+  }).join("");
+  const info = medicalInfo + (record.operations ? `<div><dt>Операции</dt><dd>${esc(record.operations)}</dd></div>` : "");
   return `<section class="doctor-profile" aria-labelledby="doctor-title">
     <h1 id="doctor-title">${esc(prefix)}<em>${esc(title.slice(prefix.length))}</em></h1>
     <div class="page-actions doctor-actions">${action("Редактировать", "edit", "doctors/" + record.id)}${outline("Краткая выписка", "summary/" + record.id)}</div>
@@ -266,21 +319,23 @@ function documentPath(id, origin) {
 function documentBack(record) {
   let origin = "";
   try { origin = decodeURIComponent(route.extra || ""); } catch { /* An invalid URL has no parent route. */ }
-  if (/^(documents\/(exams|tests|vaccines)|doctor-docs\/[\w-]+\/(exams|tests)|visits\/[\w-]+)$/.test(origin)) return origin;
+  const sectionOrigin = origin.match(/^documents\/([\w-]+)$/);
+  if (sectionOrigin && isDocumentSection(sectionOrigin[1])) return origin;
+  if (/^(doctor-docs\/[\w-]+\/(exams|tests)|visits\/[\w-]+)$/.test(origin)) return origin;
   if (itemById("visits", record.visit)) return "visits/" + record.visit;
-  return ["exams", "tests", "vaccines"].includes(record.category) ? "documents/" + record.category : "home";
+  return isDocumentSection(record.category) ? "documents/" + record.category : "home";
 }
 
 function documentList(category, doctorId = "") {
   const documents = sorted(state.documents.filter(doc => doc.category === category
     && (!doctorId || [doc.doctor, itemById("visits", doc.visit)?.doctor].includes(doctorId))));
   const term = sectionQuery.trim();
-  const matched = term ? documents.filter(doc => matchesSearch(term, [doc.title, doc.date, dateText(doc.date), doc.filename, doc.notes, doc.doctorFullName, doc.clinic])) : documents;
-  const addLabels = { tests: "Добавить анализ", exams: "Добавить исследование", vaccines: "Добавить прививку" };
+  const matched = term ? documents.filter(doc => matchesSearch(term, [doc.title, doc.date, dateText(doc.date), doc.filename,
+    doc.doctorFullName, doc.clinic], [doc.notes])) : documents;
   const add = doctorId ? "documents/doctor/" + doctorId + "/" + category : "documents/category/" + category;
-  const title = category === "exams" ? "Исследования" : db.categories[category].title;
+  const { title, addLabel } = documentSections[category];
   const origin = doctorId ? "doctor-docs/" + doctorId + "/" + category : "documents/" + category;
-  return heading(title, doctorId ? doctorHeading(itemById("doctors", doctorId)) : "", searchActions(action(addLabels[category], "new", add, "primary")))
+  return heading(title, doctorId ? doctorHeading(itemById("doctors", doctorId)) : "", searchActions(action(addLabel, "new", add, "primary")))
     + sectionSearch("Найти в разделе…")
     + list(matched.map(doc => documentRow(doc, origin)), term ? "По этому запросу ничего не найдено." : "Здесь пока нет записей.")
     + back(doctorId ? "doctors/" + doctorId : "home");
@@ -301,7 +356,7 @@ function documentPage(record) {
       ${record.category === "tests" ? action("Напомнить о повторной сдаче", "repeat", record.id, "primary") : ""}</div>
     </div>`
     + (record.notes ? section("Заметка", detailNote(record.notes)) : "")
-    + (!["tests", "exams", "vaccines"].includes(record.category) ? section("Последующие дела", list(state.reminders.filter(reminder => reminder.source === record.id).map(row => reminderRow(row)), "Напоминаний по документу пока нет."), action("Добавить напоминание", "new", "reminders/source/" + record.id)) : "")
+    + (!isDocumentSection(record.category) ? section("Последующие дела", list(state.reminders.filter(reminder => reminder.source === record.id).map(row => reminderRow(row)), "Напоминаний по документу пока нет."), action("Добавить напоминание", "new", "reminders/source/" + record.id)) : "")
     + back(documentBack(record));
 }
 
@@ -342,9 +397,18 @@ function backupPage() {
        <div class="panel backup-card"><h2>Рабочая база</h2><p class="subtle">Записи и вложения хранятся в локальной зашифрованной базе SQLCipher.</p>${action("Заблокировать базу", "lock-card")}</div>` + back("summary");
 }
 
+function summaryMedicalText(source, field, priorities) {
+  const entries = source.flatMap(record => db.medicalEntriesFor(record, field));
+  const order = Object.keys(db.medicalPriorities);
+  const selected = order.filter(priority => priorities.includes(priority))
+    .flatMap(priority => entries.filter(entry => entry.priority === priority).map(entry => entry.text));
+  return [...new Set(selected)].join("\n") || (entries.length ? "Нет записей выбранной важности" : "Не указано");
+}
+
 function summaryPage(doctor) {
   const source = doctor ? [doctor] : state.doctors;
   const join = field => [...new Set(source.map(record => record[field]?.trim()).filter(Boolean))].join("\n");
+  const prioritized = field => summaryMedicalText(source, field, defaultSummaryPriorities);
   const doctorVisits = doctor ? sorted(state.visits.filter(visit => visit.doctor === doctor.id)) : [];
   const doctorExams = doctor ? sorted(state.documents.filter(doc => doc.category === "exams"
     && [doc.doctor, itemById("visits", doc.visit)?.doctor].includes(doctor.id))) : [];
@@ -353,14 +417,16 @@ function summaryPage(doctor) {
     ...doctorExams.slice(0, 3).map(doc => [dateText(doc.date), doc.title].filter(Boolean).join(" · ")),
   ].join("\n");
   const rows = doctor
-    ? [["Диагнозы", join("diagnosis")], ["Препараты", join("medicines")], ["Операции", join("operations")], ["Приёмы и исследования", latest]]
-    : [["Аллергии", state.profile?.allergies], ["Текущие препараты", join("medicines")], ["Значимые диагнозы", join("diagnosis")], ["Операции", join("operations")], ["Контакт близкого", state.profile?.contact]];
+    ? [["Диагнозы", prioritized("diagnosis"), "diagnosis"], ["Препараты", prioritized("medicines"), "medicines"], ["Операции", join("operations")], ["Приёмы и исследования", latest]]
+    : [["Аллергии", state.profile?.allergies], ["Текущие препараты", prioritized("medicines"), "medicines"], ["Значимые диагнозы", prioritized("diagnosis"), "diagnosis"], ["Операции", join("operations")], ["Контакт близкого", state.profile?.contact]];
   return heading(doctor ? "Выписка для нового врача" : "Экстренная карточка", doctor ? doctorHeading(doctor) : "Краткая выписка по всей карте",
     `<div class="page-actions">${doctor ? "" : action("Редактировать данные", "profile")}${action("Сохранить PDF", "print", "", "primary")}</div>`)
     + `<div class="summary-grid"><div class="summary-controls"><h2>Что включить</h2>
-      ${rows.map(([label], i) => `<label><input type="checkbox" data-summary-row="${i}" checked>${esc(label)}</label>`).join("")}</div>
+      ${rows.map(([label], i) => `<label><input type="checkbox" data-summary-row="${i}" checked>${esc(label)}</label>`).join("")}
+      <fieldset class="summary-priorities"><legend>Важность диагнозов и препаратов</legend>
+        ${Object.entries(db.medicalPriorities).map(([priority, label]) => `<label><input type="checkbox" data-summary-priority="${priority}" ${defaultSummaryPriorities.includes(priority) ? "checked" : ""}>${esc(label)}</label>`).join("")}</fieldset></div>
       <article class="panel summary-paper">
-        ${rows.map(([label, value], i) => `<section id="summary-row-${i}"><h2>${esc(label)}</h2><p>${esc(value || "Не указано")}</p></section>`).join("")}
+        ${rows.map(([label, value, field], i) => `<section id="summary-row-${i}"><h2>${esc(label)}</h2><p${field ? ` data-summary-medical="${field}"` : ""}>${esc(value || "Не указано")}</p></section>`).join("")}
         <p class="metadata">Подготовлено ${esc(dateText(db.dateOffset()))}</p>
       </article></div>`
     + `<div class="bottom-actions">${outline("Назад", doctor ? "doctors/" + doctor.id : "home")}${doctor ? "" : outline("Резервная копия", "backup")}</div>`;
@@ -392,19 +458,20 @@ function detailNote(text) {
 }
 
 function results(term) {
-  if (/запланир|предстоит|ближайш/iu.test(term)) {
+  if (/^(?:что\s+)?(?:запланир\p{L}*|предстоит|ближайш\p{L}*(?:\s+события)?)$/iu.test(term)) {
     const pending = openFirst(state.reminders.filter(row => row.status === "open"));
     return heading("Ближайшие события", "По твоим записям")
       + list(pending.map(row => reminderRow(row, true)), "Пока ничего не запланировано.")
       + back("home");
   }
-  const matches = values => matchesSearch(term, values);
+  const matches = (values, details) => matchesSearch(term, values, details);
   const matched = [
-    ["Врачи", state.doctors.filter(row => matches([doctorRole(row), row.notes])),
+    ["Врачи", sortedDoctors(state.doctors.filter(row => matchesDoctor(term, row, [row.notes]))),
       row => listItem({ title: doctorHeading(row), path: "doctors/" + row.id })],
-    ["Приёмы", sorted(state.visits.filter(row => matches([row.title, row.date, dateText(row.date), row.notes, doctorName(row.doctor), row.doctorFullName, row.clinic]))), row => visitRow(row, true)],
-    ["Документы", sorted(state.documents.filter(row => matches([row.title, row.date, row.notes, row.filename, db.categories[row.category].title, doctorName(row.doctor || itemById("visits", row.visit)?.doctor)]))), documentRow],
-    ["Напоминания", openFirst(state.reminders.filter(row => matches([row.title, row.date, row.notes, doctorName(row.doctor)]))), row => reminderRow(row, true)],
+    ["Приёмы", sorted(state.visits.filter(row => matches([row.title, row.date, dateText(row.date), doctorSpecialty(itemById("doctors", row.doctor)), row.doctorFullName, row.clinic], [row.notes]))), row => visitRow(row, true)],
+    ["Документы", sorted(state.documents.filter(row => matches([row.title, row.date, dateText(row.date), row.filename,
+      doctorSpecialty(itemById("doctors", row.doctor || itemById("visits", row.visit)?.doctor))], [row.notes, db.categories[row.category].title]))), documentRow],
+    ["Напоминания", openFirst(state.reminders.filter(row => matches([row.title, row.date, dateText(row.date), doctorSpecialty(itemById("doctors", row.doctor))], [row.notes]))), row => reminderRow(row, true)],
   ];
   const groups = matched.filter(([, items]) => items.length);
   return heading("Результаты поиска", "Запрос «" + term + "»")
@@ -416,16 +483,21 @@ function render() {
   const focused = document.activeElement?.id === "section-search";
   const caret = focused ? document.activeElement.selectionStart : null;
   const [page, id = "", extra = ""] = location.hash.slice(1).split("/");
-  const resolvedPage = page === "documents" && !["exams", "tests", "vaccines"].includes(id) ? "home" : page;
+  const resolvedPage = page === "documents" && !isDocumentSection(id) ? "home" : page;
   route = { page: pagesAvailable.has(resolvedPage) ? resolvedPage : "home", id, extra };
   const doctorRoute = ["doctors", "history", "doctor-docs"].includes(route.page) || (route.page === "summary" && id);
   const docCategory = route.page === "document" ? itemById("documents", id)?.category : id;
   const navPage = doctorRoute ? "doctors" : ["documents", "document"].includes(route.page)
     ? "documents/" + docCategory : route.page === "reminder" || route.page === "reminders" ? "home" : route.page;
-  const pinned = state.doctors.filter(doctor => doctor.pinned === true);
-  $("#nav").innerHTML = navigation.map(([path, label, icon]) =>
-    `<a class="nav-item" href="#${path}" aria-label="${label}" ${path === navPage ? 'aria-current="page"' : ""}><span class="nav-icon icon-${icon}" aria-hidden="true"></span><span class="nav-label">${label}</span></a>
-      ${path === "doctors" && pinned.length ? `<ul class="doctor-subnav">${pinned.map(doc => `<li><a href="#doctors/${esc(doc.id)}" ${doc.id === id ? 'aria-current="page"' : ""}>${esc(doctorRole(doc))}</a></li>`).join("")}</ul>` : ""}`).join("");
+  const pinned = sortedDoctors(state.doctors.filter(doctor => doctor.pinned === true));
+  $("#nav").innerHTML = navigation.map(([path, label, icon]) => {
+    const item = `<a class="nav-item" href="#${path}" aria-label="${label}" ${path === navPage ? 'aria-current="page"' : ""}><span class="nav-icon icon-${icon}" aria-hidden="true"></span><span class="nav-label">${label}</span></a>`;
+    if (path !== "doctors" || !pinned.length) return item;
+    const subnav = `<ul class="doctor-subnav">${pinned.map(doc => `<li><a href="#doctors/${esc(doc.id)}" ${doc.id === id ? 'aria-current="page"' : ""}>${esc(doctorHeading(doc))}</a></li>`).join("")}</ul>`;
+    return `<div class="doctor-nav-group"><div class="doctor-nav-row">${item}
+      <button type="button" class="doctor-subnav-toggle" aria-label="Закреплённые врачи" aria-expanded="false" aria-controls="pinned-doctors"></button></div>
+      <div id="pinned-doctors" class="doctor-subnav-reveal">${subnav}</div></div>`;
+  }).join("");
   document.body.dataset.view = route.page;
   const homePage = route.page === "home";
   $("#home-title").hidden = !homePage;
@@ -478,6 +550,32 @@ function fields(record) {
   return { field, select, notes, textarea, doctor };
 }
 
+function medicalEntryRow(field, entry = { text: "", priority: "high" }) {
+  const { single, remove } = medicalFieldLabels[field];
+  return `<div class="medical-entry">
+    <label class="field">${single}<textarea data-medical-text maxlength="16000" rows="2">${esc(entry.text)}</textarea></label>
+    <div class="medical-entry-actions"><label class="field">Важно для жизни и здоровья?<select data-medical-priority>
+      ${Object.entries(db.medicalPriorities).map(([priority, label]) => option(priority, label, entry.priority)).join("")}</select></label>
+      <button type="button" class="button outline-button" data-medical-remove aria-label="${remove}">Убрать</button></div>
+  </div>`;
+}
+
+function medicalEntryFields(record, field) {
+  const { title, add } = medicalFieldLabels[field];
+  const entries = db.medicalEntriesFor(record, field);
+  return `<fieldset class="medical-fields" data-medical-field="${field}"><legend>${title}</legend>
+    <div class="medical-entries" data-medical-items>${entries.map(entry => medicalEntryRow(field, entry)).join("")}</div>
+    <button type="button" class="button outline-button" data-medical-add="${field}">${add}</button></fieldset>`;
+}
+
+function collectMedicalEntries(form, field) {
+  const rows = form.querySelectorAll(`[data-medical-field="${field}"] .medical-entry`);
+  return Array.from(rows, row => ({
+    text: row.querySelector("[data-medical-text]").value.trim(),
+    priority: row.querySelector("[data-medical-priority]").value,
+  })).filter(entry => entry.text);
+}
+
 function editForm(kind, id, preset = {}) {
   const record = id ? itemById(kind, id) : null;
   if (id && !record) throw new Error("Запись больше недоступна.");
@@ -488,7 +586,7 @@ function editForm(kind, id, preset = {}) {
   const { field, select, notes, textarea, doctor } = fields(values);
   const layouts = {
     doctors: () => field("title", "Специальность", "text", true)
-      + textarea("diagnosis", "Основной диагноз") + textarea("medicines", "Препараты") + textarea("operations", "Операции") + notes(),
+      + db.medicalFields.map(name => medicalEntryFields(values, name)).join("") + textarea("operations", "Операции") + notes(),
     visits: () => field("title", "Название приёма", "text", true) + field("date", "Дата", "date", true) + doctor()
       + field("doctorFullName", "ФИО врача") + field("clinic", "Место приёма / клиника") + textarea("notes", "Краткая выжимка"),
     documents: () => field("title", "Название документа", "text", true)
@@ -512,6 +610,22 @@ function editForm(kind, id, preset = {}) {
       <div class="form-buttons"><button class="button primary" type="submit">${creatingReminder ? "Создать напоминание" : "Сохранить"}</button>${action("Отмена", "close")}
       ${record ? action("Удалить", "delete", kind + "/" + id, "danger") : ""}</div></form>`);
   const formElement = $("#edit-form");
+  if (kind === "doctors") {
+    formElement.addEventListener("click", event => {
+      const add = event.target.closest("[data-medical-add]");
+      if (add) {
+        const items = add.closest("[data-medical-field]").querySelector("[data-medical-items]");
+        items.insertAdjacentHTML("beforeend", medicalEntryRow(add.dataset.medicalAdd));
+        items.lastElementChild.querySelector("textarea").focus();
+      }
+      const remove = event.target.closest("[data-medical-remove]");
+      if (remove) {
+        const group = remove.closest("[data-medical-field]");
+        remove.closest(".medical-entry").remove();
+        group.querySelector("[data-medical-add]").focus();
+      }
+    });
+  }
   if (kind === "documents") {
     const category = formElement.elements.category;
     const examFields = formElement.querySelector("[data-exam-fields]");
@@ -534,7 +648,18 @@ function editForm(kind, id, preset = {}) {
       delete data.attachment;
       const patch = Object.fromEntries(Object.entries(data).map(([key, value]) => [key, value.trim()]));
       if (!patch.title) throw new Error("Введи название записи.");
-      if (kind === "doctors") patch.specialty = patch.title;
+      if (kind === "doctors") {
+        patch.specialty = patch.title;
+        patch.medicalEntries = {};
+        for (const field of db.medicalFields) {
+          const entries = collectMedicalEntries(form, field);
+          const text = db.medicalEntryText(entries);
+          if (text.length > 16000) throw new Error("Слишком длинный список: " + medicalFieldLabels[field].title.toLocaleLowerCase("ru") + ".");
+          if (entries.some(entry => !Object.hasOwn(db.medicalPriorities, entry.priority))) throw new Error("Выбери важность каждой записи.");
+          patch.medicalEntries[field] = entries;
+          patch[field] = text;
+        }
+      }
       if (attachment?.name && (!/\.(pdf|jpe?g|png|webp|heic|heif|docx|csv)$/i.test(attachment.name) || attachment.size > db.maxFile)) {
         throw new Error("Выбери PDF, фото, DOCX или CSV размером до 20 МБ.");
       }
@@ -729,8 +854,9 @@ async function remove(kind, id) {
 const actions = {
   close: () => dialog.close(),
   "add-record": () => {
-    const options = [["Врач", "doctors"], ["Приём", "visits"], ["Исследование", "documents/category/exams"],
-      ["Анализ", "documents/category/tests"], ["Прививка", "documents/category/vaccines"], ["Напоминание", "reminders"]];
+    const options = [["Врач", "doctors"], ["Приём", "visits"],
+      ...Object.entries(documentSections).map(([category, { single }]) => [single, "documents/category/" + category]),
+      ["Напоминание", "reminders"]];
     openModal("Что добавить?", `<div class="pick-grid">${options.map(([label, path]) => action(label, "new", path)).join("")}</div>`);
   },
   new: value => {
@@ -781,6 +907,40 @@ function resetSearch() {
   sectionSearchOpen = false;
 }
 
+function closePinnedDoctors() {
+  $(".doctor-subnav-toggle")?.setAttribute("aria-expanded", "false");
+  sidebarPointerFocus = false;
+}
+
+sidebar.addEventListener("pointerdown", event => {
+  sidebarPointerFocus = event.pointerType === "mouse";
+});
+sidebar.addEventListener("click", event => {
+  const toggle = event.target.closest(".doctor-subnav-toggle");
+  if (toggle) toggle.setAttribute("aria-expanded", String(toggle.getAttribute("aria-expanded") !== "true"));
+});
+sidebar.addEventListener("pointerleave", event => {
+  if (event.pointerType !== "mouse") return;
+  const active = document.activeElement;
+  if (sidebar.contains(active) && (sidebarPointerFocus || !active.matches(":focus-visible"))) active.blur();
+  if (!sidebar.matches(":focus-within")) closePinnedDoctors();
+});
+sidebar.addEventListener("focusout", event => {
+  if (!sidebar.contains(event.relatedTarget) && !sidebar.matches(":hover")) closePinnedDoctors();
+});
+sidebar.addEventListener("keydown", event => {
+  sidebarPointerFocus = false;
+  const toggle = $(".doctor-subnav-toggle[aria-expanded='true']");
+  if (event.key === "Escape" && toggle) {
+    event.preventDefault();
+    toggle.focus();
+    closePinnedDoctors();
+  }
+});
+document.addEventListener("pointerdown", event => {
+  if (!sidebar.contains(event.target)) closePinnedDoctors();
+});
+
 document.addEventListener("click", async event => {
   const internalLink = event.target.closest('a[href^="#"]');
   if (internalLink?.hash === location.hash && (homeSearch.value || sectionSearchOpen)) {
@@ -827,6 +987,13 @@ view.addEventListener("input", event => {
 view.addEventListener("change", event => {
   const value = event.target.dataset.summaryRow;
   if (value !== undefined) $("#summary-row-" + value).hidden = !event.target.checked;
+  if (event.target.dataset.summaryPriority !== undefined) {
+    const source = route.id ? [itemById("doctors", route.id)].filter(Boolean) : state.doctors;
+    const priorities = Array.from(view.querySelectorAll("[data-summary-priority]:checked"), input => input.dataset.summaryPriority);
+    for (const paragraph of view.querySelectorAll("[data-summary-medical]")) {
+      paragraph.textContent = summaryMedicalText(source, paragraph.dataset.summaryMedical, priorities);
+    }
+  }
 });
 document.addEventListener("keydown", event => {
   if (event.key === "/" && !event.ctrlKey && !event.metaKey && !dialog.open && !event.target.matches("input, textarea, select, [contenteditable]")) {
@@ -883,6 +1050,7 @@ function showUnlock(reason = "") {
       const password = input.value;
       input.value = "";
       state = await db.unlock(password);
+      history.replaceState(null, "", "#home");
       render();
     });
   });

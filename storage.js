@@ -3,8 +3,10 @@
 window.HealthStorage = (() => {
   const categories = {
     tests: { title: "Анализы", color: "" },
-    vaccines: { title: "Прививки", color: "mint" },
+    vaccines: { title: "Вакцинация", color: "mint" },
     exams: { title: "Обследования", color: "blue" },
+    certificates: { title: "Справки", color: "blue" },
+    discharges: { title: "Выписки из стационаров", color: "rose" },
     reports: { title: "Заключения", color: "rose" },
     prescriptions: { title: "Назначения", color: "amber" },
     other: { title: "Прочее", color: "" },
@@ -13,6 +15,9 @@ window.HealthStorage = (() => {
   const maxFile = 20 * 1024 * 1024;
   const maxBackup = 100 * 1024 * 1024;
   const iterations = 600000;
+  const medicalFields = ["diagnosis", "medicines"];
+  const medicalPriorities = { high: "Да", low: "Нет" };
+  const storedMedicalPriorities = new Set(["high", "medium", "low", "unrated"]);
   const fields = {
     doctors: ["id", "title", "specialty", "clinic", "notes"],
     visits: ["id", "title", "date", "doctor", "notes"],
@@ -34,6 +39,28 @@ window.HealthStorage = (() => {
 
   function blank() {
     return { version: 1, doctors: [], visits: [], documents: [], reminders: [], profile: { allergies: "", contact: "" } };
+  }
+
+  const medicalEntryText = entries => entries.map(entry => entry.text).join("\n");
+  const medicalImportance = priority => priority === "low" ? "low" : "high";
+
+  function validMedicalEntries(entries) {
+    return Array.isArray(entries) && entries.every(entry => entry && typeof entry.text === "string"
+      && entry.text.trim() && storedMedicalPriorities.has(entry.priority))
+      && medicalEntryText(entries).length <= 16000;
+  }
+
+  function medicalEntriesFor(record, field) {
+    const stored = record?.medicalEntries?.[field];
+    const entries = validMedicalEntries(stored)
+      ? stored.map(({ text, priority }) => ({ text, priority: medicalImportance(priority) })) : null;
+    const legacy = typeof record?.[field] === "string" ? record[field].trim() : "";
+    if (entries && (record[field] === undefined || medicalEntryText(entries) === legacy)) return entries;
+
+    // Older versions store one text field. Keep unchanged entries' priorities if that text was edited there.
+    return legacy.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(text => ({
+      text, priority: entries?.find(entry => entry.text === text)?.priority ?? "high",
+    }));
   }
 
   let token;
@@ -129,7 +156,22 @@ window.HealthStorage = (() => {
           }
           record[field] = row[field] ?? "";
         }
-        if (kind === "doctors") record.pinned = row.pinned === true;
+        if (kind === "doctors") {
+          record.pinned = row.pinned === true;
+          if (row.medicalEntries !== undefined) {
+            if (!row.medicalEntries || typeof row.medicalEntries !== "object" || Array.isArray(row.medicalEntries)) {
+              throw new Error("Повреждённые медицинские записи в копии.");
+            }
+            record.medicalEntries = {};
+            for (const field of medicalFields) {
+              const entries = row.medicalEntries[field];
+              if (entries === undefined) continue;
+              if (!validMedicalEntries(entries)) throw new Error("Повреждённые медицинские записи в копии.");
+              record.medicalEntries[field] = entries.map(({ text, priority }) => ({ text, priority: medicalImportance(priority) }));
+              if (row[field] === undefined) record[field] = medicalEntryText(entries);
+            }
+          }
+        }
         if (!/^[\w-]{1,80}$/.test(record.id) || seen.has(record.id) || !record.title.trim()) throw new Error("Неверный идентификатор или название в копии.");
         seen.add(record.id);
         if (record.date && !/^\d{4}-\d{2}-\d{2}$/.test(record.date)) throw new Error("Неверная дата в копии.");
@@ -195,5 +237,6 @@ window.HealthStorage = (() => {
     return normalizeBackup(JSON.parse(new TextDecoder().decode(payload)));
   }
 
-  return { categories, types, maxFile, dateOffset, access, unlock, lock, makeBackup, unpackBackup };
+  return { categories, types, maxFile, dateOffset, access, unlock, lock, makeBackup, unpackBackup,
+    medicalFields, medicalPriorities, medicalEntryText, medicalEntriesFor };
 })();
